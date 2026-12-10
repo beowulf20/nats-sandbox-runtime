@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -335,6 +336,65 @@ func TestNATSPanicFailureAndInvalidPrefixReleaseWorker(t *testing.T) {
 	msg, err := nc.Request(runtimePythonEndpointSubject, []byte(`{"code":"fixture","artifact_exclude_prefixes":["../escape"]}`), time.Second)
 	if err != nil || msg.Header.Get(micro.ErrorCodeHeader) != "400" {
 		t.Fatalf("msg=%v err=%v", msg, err)
+	}
+}
+
+func TestNATSClassifiesGuestScriptFailures(t *testing.T) {
+	firecracker := os.Getenv("NATS_RUNTIME_TEST_FIRECRACKER")
+	python, err := exec.LookPath("python3")
+	if err != nil && firecracker == "" {
+		t.Skip("python3 required")
+	}
+	_, nc := concurrencyRuntime(t, 1, func(ctx context.Context, cfg LocalPythonConfig) (LocalPythonExecResult, error) {
+		if firecracker != "" {
+			cfg.FirecrackerPath = firecracker
+			if strings.Contains(cfg.InlineCommand, "while True") {
+				cfg.ExecTimeout = 2 * time.Second
+			}
+			return RunLocalPythonExec(ctx, cfg)
+		}
+		output, err := exec.CommandContext(ctx, python, "-c", cfg.InlineCommand).CombinedOutput()
+		if ctx.Err() != nil {
+			return LocalPythonExecResult{Stdout: output}, ctx.Err()
+		}
+		if err != nil || !strings.Contains(string(output), "__NATS_SANDBOX_RUNTIME_COMPLETE_") {
+			return LocalPythonExecResult{Stdout: output}, errPythonCompletionMissing
+		}
+		return LocalPythonExecResult{Stdout: output}, nil
+	})
+	type guestCase struct{ code, status, category string }
+	cases := []guestCase{
+		{`raise ValueError("private fixture")`, "500", "script_error"},
+		{`import os; os._exit(0)`, "500", "execution_failed"},
+		{`print("success")`, "", ""},
+	}
+	if firecracker != "" {
+		cases = append(cases,
+			guestCase{"while True: pass", "500", "execution_failed"},
+			guestCase{"import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt; plt.bar(['A'], [1]); plt.savefig('/workspace/probe.png')", "", ""},
+		)
+	}
+	for _, tc := range cases {
+		data, err := json.Marshal(PythonRunRequest{Code: tc.code})
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, err := nc.Request(runtimePythonEndpointSubject, data, 45*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := msg.Header.Get(micro.ErrorCodeHeader); got != tc.status {
+			t.Fatalf("status = %q, want %q for %s", got, tc.status, tc.code)
+		}
+		if got := msg.Header.Get("Nats-Sandbox-Runtime-Error-Code"); got != tc.category {
+			t.Fatalf("runtime error code = %q, want %q", got, tc.category)
+		}
+		if strings.Contains(msg.Header.Get(micro.ErrorHeader), "private fixture") {
+			t.Fatal("private exception text leaked into the NATS error description")
+		}
+		if strings.Contains(tc.code, "probe.png") && !strings.Contains(string(msg.Data), "probe.png") {
+			t.Fatal("missing chart artifact")
+		}
 	}
 }
 

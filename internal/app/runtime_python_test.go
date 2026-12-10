@@ -268,10 +268,32 @@ func TestExtractRuntimePythonStdoutUsesServiceMarkers(t *testing.T) {
 }
 
 func TestWrapRuntimePythonCodeAddsMarkers(t *testing.T) {
-	got := wrapRuntimePythonCode("print(42)", "START", "END", "COMPLETE")
+	got := wrapRuntimePythonCode("print(42)", "START", "END", "COMPLETE", "FAILED")
 
-	if !containsAll(got, `print("START")`, "print(42)", `print("END")`, "/usr/bin/sync", `print("COMPLETE")`) {
+	if !containsAll(got, `print("START")`, "print(42)", `print("END")`, "/usr/bin/sync", `print("COMPLETE")`, `"FAILED"`) {
 		t.Fatalf("wrapped code = %q, want start, end, sync, and completion markers", got)
+	}
+}
+
+func TestClassifyPythonExecution(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stdout string
+		err    error
+		want   error
+	}{
+		{"observed exception", "output\nFAILED\r\n", errPythonCompletionMissing, errPythonScriptFailed},
+		{"unexplained exit", "output\n", errPythonCompletionMissing, errPythonCompletionMissing},
+		{"wrong marker", "output\nFAILED_WRONG\n", errPythonCompletionMissing, errPythonCompletionMissing},
+		{"timeout", "output\nFAILED\n", context.DeadlineExceeded, context.DeadlineExceeded},
+		{"success", "output\n", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, err := classifyPythonExecution([]byte(tc.stdout), "FAILED", tc.err)
+			if err != tc.want || (err == errPythonScriptFailed && strings.Contains(string(stdout), "FAILED")) {
+				t.Fatalf("stdout=%q err=%v, want err=%v and no internal marker for script failure", stdout, err, tc.want)
+			}
+		})
 	}
 }
 

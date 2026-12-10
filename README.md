@@ -504,6 +504,12 @@ Python failure followed by a clean VM exit is returned as an error.
 
 ## Runtime observability
 
+A captured Python exception returns microservice status `500` and
+`Nats-Sandbox-Runtime-Error-Code: script_error`. Startup failures, timeouts,
+and exits without a captured exception keep their runtime error codes.
+`sandbox_runtime_runs_total` keeps its `result` label. Failed runs also
+include `failure_kind=script` or `failure_kind=runtime`.
+
 See [runtime observability](observability/README.md) for JSON logging, optional
 OTLP/gRPC export, Collector/Prometheus setup, and recovery behavior.
 

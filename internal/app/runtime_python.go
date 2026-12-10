@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,8 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 )
+
+var errPythonScriptFailed = errors.New("python script failed")
 
 const (
 	runtimePythonServiceName        = "python-runtime"
@@ -385,6 +388,8 @@ func (s *runtimePythonService) handleAccepted(ctx context.Context, req micro.Req
 		var capacity *workspaceCapacityError
 		if errors.As(err, &capacity) {
 			category, description = "workspace_full", capacity.publicMessage()
+		} else if errors.Is(err, errPythonScriptFailed) {
+			category, description = "script_error", errPythonScriptFailed.Error()
 		}
 		replyPythonRunError(req, "500", category, description, s.logHeaders(stdout, stderr))
 		return
@@ -435,14 +440,21 @@ func (s *runtimePythonService) run(ctx context.Context, worker RuntimeWorker, ru
 		}
 		result := "success"
 		level := slog.LevelInfo
+		logger := telemetry.Logger
+		runAttrs := metric.WithAttributes(attribute.String("result", result))
 		if err != nil {
 			result = "error"
 			level = slog.LevelError
+			kind := "runtime"
+			if errors.Is(err, errPythonScriptFailed) {
+				kind = "script"
+			}
+			runAttrs = metric.WithAttributes(attribute.String("result", result), attribute.String("failure_kind", kind))
+			logger = logger.With("failure_kind", kind)
 		}
-		attrs := metric.WithAttributes(attribute.String("result", result))
-		telemetry.Runs.Add(parentCtx, 1, attrs)
-		telemetry.RunDuration.Record(parentCtx, time.Since(start).Seconds(), attrs)
-		telemetry.Logger.Log(parentCtx, level, "runtime run completed", "event", "runtime.run.completed", "run_id", runID, "thread_id", runReq.ThreadID, "worker_id", worker.ID, "result", result, "duration_ms", float64(time.Since(start))/float64(time.Millisecond))
+		telemetry.Runs.Add(parentCtx, 1, runAttrs)
+		telemetry.RunDuration.Record(parentCtx, time.Since(start).Seconds(), metric.WithAttributes(attribute.String("result", result)))
+		logger.Log(parentCtx, level, "runtime run completed", "event", "runtime.run.completed", "run_id", runID, "thread_id", runReq.ThreadID, "worker_id", worker.ID, "result", result, "duration_ms", float64(time.Since(start))/float64(time.Millisecond))
 	}()
 	workspaceLease, err := s.workspaceLeaseForRunContext(ctx, runReq, runID)
 	if err != nil {
@@ -507,7 +519,8 @@ func (s *runtimePythonService) run(ctx context.Context, worker RuntimeWorker, ru
 	startMarker := "__NATS_SANDBOX_RUNTIME_STDOUT_START_" + sanitizeRunIDForMarker(runID) + "__"
 	endMarker := "__NATS_SANDBOX_RUNTIME_STDOUT_END_" + sanitizeRunIDForMarker(runID) + "__"
 	completionMarker := "__NATS_SANDBOX_RUNTIME_COMPLETE_" + sanitizeRunIDForMarker(runID) + "__"
-	cfg, err := s.localPythonConfigForRunContext(ctx, worker, runReq, workDir, workspaceDir, workspaceImagePath, wrapRuntimePythonCode(code, startMarker, endMarker, completionMarker))
+	failureMarker := "__NATS_SANDBOX_RUNTIME_FAILED_" + rand.Text() + "__"
+	cfg, err := s.localPythonConfigForRunContext(ctx, worker, runReq, workDir, workspaceDir, workspaceImagePath, wrapRuntimePythonCode(code, startMarker, endMarker, completionMarker, failureMarker))
 	if err != nil {
 		return PythonRunResponse{}, nil, nil, err
 	}
@@ -526,9 +539,15 @@ func (s *runtimePythonService) run(ctx context.Context, worker RuntimeWorker, ru
 			if p := recover(); p != nil {
 				err = fmt.Errorf("execution panic: %v", p)
 			}
-			endRuntimeSpan(executeSpan, err, "execution_failure")
+			class := "execution_failure"
+			if errors.Is(err, errPythonScriptFailed) {
+				class = "script_error"
+			}
+			endRuntimeSpan(executeSpan, err, class)
 		}()
-		return execute(executeCtx, cfg)
+		result, err = execute(executeCtx, cfg)
+		result.Stdout, err = classifyPythonExecution(result.Stdout, failureMarker, err)
+		return result, err
 	}()
 	stdout := extractRuntimePythonStdout(result.Stdout, startMarker, endMarker)
 	if err != nil {
@@ -828,13 +847,30 @@ func truncateForMetadata(data []byte, limitMiB int64) ([]byte, bool) {
 	return data[:limit], true
 }
 
-func wrapRuntimePythonCode(code, startMarker, endMarker, completionMarker string) string {
+func wrapRuntimePythonCode(code, startMarker, endMarker, completionMarker, failureMarker string) string {
 	return "import subprocess as __nats_runtime_subprocess\n" +
 		"print(" + strconv.Quote(startMarker) + ")\n" +
-		code + "\n" +
+		"try:\n" +
+		"    exec(compile(" + strconv.Quote(code) + ", '<python.run>', 'exec'), globals(), globals())\n" +
+		"except BaseException:\n" +
+		"    print('\\n' + " + strconv.Quote(failureMarker) + ", flush=True)\n" +
+		"    raise\n" +
 		"print(" + strconv.Quote(endMarker) + ")\n" +
 		"__nats_runtime_subprocess.run(['/usr/bin/sync'], check=False)\n" +
 		"print(" + strconv.Quote(completionMarker) + ")\n"
+}
+
+func classifyPythonExecution(stdout []byte, marker string, err error) ([]byte, error) {
+	if !errors.Is(err, errPythonCompletionMissing) {
+		return stdout, err
+	}
+	lines := strings.Split(string(stdout), "\n")
+	for i, line := range lines {
+		if strings.TrimSuffix(line, "\r") == marker {
+			return []byte(strings.Join(append(lines[:i], lines[i+1:]...), "\n")), errPythonScriptFailed
+		}
+	}
+	return stdout, err
 }
 
 func extractRuntimePythonStdout(output []byte, startMarker, endMarker string) []byte {

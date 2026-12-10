@@ -21,6 +21,8 @@ import (
 	"time"
 )
 
+var errPythonCompletionMissing = errors.New("python execution exited without its completion marker")
+
 type firecrackerVMConfig struct {
 	BootSource    firecrackerBootSource    `json:"boot-source"`
 	Drives        []firecrackerDrive       `json:"drives"`
@@ -489,7 +491,7 @@ func waitForLocalPythonSnapshotCompletion(ctx context.Context, cfg LocalPythonCo
 		select {
 		case <-completionWriter.Done():
 		default:
-			return fmt.Errorf("python execution exited without its completion marker")
+			return errPythonCompletionMissing
 		}
 	}
 	return err
